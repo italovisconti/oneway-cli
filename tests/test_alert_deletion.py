@@ -5,10 +5,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from curl_cffi.requests import RequestsError
+
 SRC = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC))
 
-from oneway_cli.client import ALERTS_URL, OneWayError, delete_alert
+from oneway_cli.client import (
+    ALERTS_URL,
+    OneWayError,
+    delete_alert,
+    delete_alert_detail,
+    select_alert,
+)
 
 
 TRACKING = "ABC123456"
@@ -80,6 +88,66 @@ class TestDeleteAlert(unittest.TestCase):
 
         self.assertIn("formulario", str(error.exception))
         self.session.post.assert_not_called()
+
+    def test_dry_run_selects_without_edit_get_or_post(self) -> None:
+        self.protected_get.return_value = response(ALERTS_URL, LIST_WITH_ALERT)
+
+        detail = delete_alert(self.session, TRACKING, "aereo", dry_run=True)
+
+        self.assertEqual(detail.alert.alert_id, "alert-uuid")
+        self.assertEqual(self.protected_get.call_count, 1)
+        self.session.post.assert_not_called()
+
+    def test_selects_unique_id_prefix_across_all_alerts(self) -> None:
+        second_alert = LIST_WITH_ALERT.replace("alert-uuid", "alert-other")
+        self.protected_get.return_value = response(
+            ALERTS_URL, LIST_WITH_ALERT + second_alert
+        )
+
+        detail = select_alert(self.session, alert_id="alert-u")
+
+        self.assertEqual(detail.alert.alert_id, "alert-uuid")
+        self.assertEqual(self.session.get.call_count, 0)
+        self.protected_get.assert_called_once_with(self.session, ALERTS_URL)
+
+    def test_rejects_ambiguous_id_prefix(self) -> None:
+        html = (
+            LIST_WITH_ALERT
+            + LIST_WITH_ALERT.replace("alert-uuid", "alert-uuid-2")
+        )
+        self.protected_get.return_value = response(ALERTS_URL, html)
+
+        with self.assertRaises(OneWayError) as error:
+            select_alert(self.session, alert_id="alert-u")
+
+        self.assertIn("ambiguo", str(error.exception))
+
+    def test_deletes_by_id_confirms_selected_id_not_whole_type(self) -> None:
+        other = LIST_WITH_ALERT.replace("alert-uuid", "alert-other")
+        self.protected_get.side_effect = [
+            response(ALERTS_URL, LIST_WITH_ALERT + other),
+            response(EDIT_URL, EDIT_PAGE),
+            response(ALERTS_URL, other),
+        ]
+        self.session.post.return_value = response(
+            DELETE_URL, status=302, location=ALERTS_URL
+        )
+
+        delete_alert(self.session, alert_id="alert-uuid")
+
+        self.session.post.assert_called_once()
+
+    def test_delete_post_is_not_retried_on_network_error(self) -> None:
+        self.protected_get.side_effect = [
+            response(ALERTS_URL, LIST_WITH_ALERT),
+            response(EDIT_URL, EDIT_PAGE),
+        ]
+        self.session.post.side_effect = RequestsError("timeout")
+
+        with self.assertRaises(RequestsError):
+            delete_alert(self.session, TRACKING, "aereo")
+
+        self.session.post.assert_called_once()
 
 
 if __name__ == "__main__":

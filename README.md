@@ -25,17 +25,31 @@ ow-cli login
 # Listar órdenes pendientes
 ow-cli orders
 
+# Resumen de órdenes activas, trackings y alertas pendientes
+ow-cli summary
+
 # Consultar un tracking
 ow-cli track <TRACKING>
+
+# Ver cambios desde la última consulta de un tracking
+ow-cli track <TRACKING> --changes
+
+# Ver todas las alertas de la cuenta
+ow-cli alerts --all --status Pendiente
 
 # Crear una alerta
 ow-cli create-alert <TRACKING> --type aereo
 
-# Eliminar una alerta
+# Previsualizar o eliminar una alerta
+ow-cli delete-alert <TRACKING> --type aereo --dry-run
 ow-cli delete-alert <TRACKING> --type aereo
 ```
 
-La primera vez que se ejecuta un comando protegido, el CLI solicita el correo y la contraseña de One Way Cargo. También se pueden definir las variables de entorno `ONEWAY_EMAIL` y `ONEWAY_PASSWORD` para ejecuciones no interactivas.
+La primera vez que se ejecuta un comando protegido, el CLI solicita el correo y la contraseña de One Way Cargo. También se pueden definir las variables de entorno `ONEWAY_EMAIL` y `ONEWAY_PASSWORD` para ejecuciones no interactivas. El CLI no carga archivos `.env` automáticamente; para usar un `.env` local en la shell actual:
+
+```bash
+set -a; source .env; set +a
+```
 
 ## Instalación
 
@@ -114,23 +128,39 @@ La columna `Cargos` lista cada cargo con su etiqueta, monto y estado. La columna
 
 Por defecto se ocultan las órdenes en estado `pagado`. Usar `--all` para incluirlas. Usar `--status` para filtrar por un estado exacto o parcial. `--json` devuelve un JSON anidado con órdenes, cargos, reempaques y el total.
 
+### Resumen
+
+```bash
+ow-cli summary
+ow-cli summary --json
+```
+
+Muestra en una sola consulta las órdenes activas (excluyendo `Pagado` y filas de detalle), el último evento conocido de cada tracking y las alertas en estado `Pendiente`. Si la consulta de un tracking falla, el resumen lo indica sin ocultar el resto de la información.
+
 ### Tracking
 
 ```bash
 ow-cli track <TRACKING>
 ow-cli track <TRACKING> --json
+ow-cli track <TRACKING> --changes
+ow-cli track <TRACKING> --changes --json
 ```
 
 Muestra llegada a Miami y Venezuela, peso, dimensiones e historial de movimientos del tracking.
+
+Con `--changes`, el CLI guarda una copia local del último estado en `tracking_snapshots.json` dentro del directorio de configuración privado (`platformdirs`). En la primera consulta muestra el estado completo y guarda la referencia; en las siguientes muestra solo los movimientos nuevos, los cambios en peso/dimensiones/fechas y la hora de la consulta anterior. El archivo se escribe de forma atómica con permisos `0600`. `--json` expone `first_check`, `previous_checked_at`, `new_events` y `changed_fields`.
 
 ### Alertas
 
 ```bash
 ow-cli alerts <TRACKING>
-ow-cli alerts <TRACKING> --json
+ow-cli alerts <TRACKING> --status Atendida --json
+ow-cli alerts --all
+ow-cli alerts --all --status Pendiente
+ow-cli alerts
 ```
 
-Lista las alertas existentes del tracking.
+Sin tracking (o con `--all`), lista todas las alertas de la cuenta recorriendo todas las páginas del sitio y añade la columna `Tracking`. Se puede filtrar por estado con `--status` de forma parcial e insensible a mayúsculas y acentos. La salida de tabla muestra un prefijo corto del ID de cada alerta; `--json` incluye el campo `alert_id` completo. Las alertas antiguas que no tienen enlace de edición se muestran y consultan igual, pero no se pueden eliminar desde el CLI.
 
 ### Crear alerta
 
@@ -151,18 +181,21 @@ Tipos disponibles:
 | `quotation` | Solicitar cotización |
 | `hold` | Solicitar retener un paquete |
 
-`verification`, `quotation` y `hold` requieren `--accept-storage-fee` cuando aplique un cargo de almacenamiento.
+`verification`, `quotation` y `hold` requieren `--accept-storage-fee` cuando aplique un cargo de almacenamiento. Esta validación se realiza antes de iniciar sesión o crear cualquier alerta, incluso con `--dry-run`.
 
 El CLI consulta las alertas existentes antes de crear una y evita duplicados del mismo tipo. Después del envío vuelve a consultarlas para confirmar la creación. El tipo `repack` aún no está disponible porque requiere enviar varios trackings y sus consentimientos en una sola operación.
 
 ### Eliminar alerta
 
 ```bash
+ow-cli delete-alert <TRACKING> --type aereo --dry-run
 ow-cli delete-alert <TRACKING> --type aereo
 ow-cli delete-alert <TRACKING> --type maritimo --yes
+ow-cli delete-alert --id 17133c92 --dry-run
+ow-cli delete-alert --id 17133c92-d8cd-47ce-9872-4e3780697729
 ```
 
-El comando requiere el tracking y un solo `--type`, pide confirmación por defecto y confirma en el sitio que la alerta haya desaparecido. Solo se elimina una alerta editable; si hay varias del mismo tipo para el tracking, el CLI evita una eliminación ambigua.
+Se puede elegir una alerta por tracking + `--type`, o por `--id` (completo o un prefijo único; no se pueden mezclar ambas formas). Muestra la alerta seleccionada con `--dry-run` sin eliminarla, pide confirmación por defecto y confirma en el sitio que ese ID haya desaparecido. Si hay varias alertas del mismo tipo para un tracking, el error incluye los IDs cortos para reintentar con `--id`.
 
 ### Sesión
 
@@ -190,6 +223,13 @@ Typer CLI
 ```
 
 La autenticación respeta el campo temporal del formulario de login. Las operaciones protegidas detectan redirecciones al login y no declaran éxito hasta confirmar el resultado en el sitio. La sesión se almacena en caché durante una hora con renovación automática.
+
+Las solicitudes de lectura (incluido el POST de consulta de tracking) reintentan una vez ante errores temporales de red o respuestas 5xx. Las operaciones que crean o eliminan alertas no se reintentan automáticamente para evitar duplicados; si hay un fallo incierto, consulta primero las alertas antes de volver a intentarlo.
+
+## Uso por agentes
+
+- [`AGENTS.md`](AGENTS.md) contiene las reglas operativas y de seguridad para agentes.
+- [`.opencode/skills/oneway-cli/SKILL.md`](.opencode/skills/oneway-cli/SKILL.md) es una skill de proyecto con comandos, ejemplos y criterios de confirmación para que un agente sepa cuándo usar el CLI sin improvisar.
 
 ## Estado
 

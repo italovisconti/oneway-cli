@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import Mock, patch
 from pathlib import Path
 
+from curl_cffi.requests import RequestsError
+
 SRC = Path(__file__).resolve().parent.parent / "src"
 sys.path.insert(0, str(SRC))
 
@@ -66,11 +68,19 @@ class TestCreateAlertNetwork(unittest.TestCase):
         with self.assertRaises(AuthenticationExpired):
             create_alert(self.session, TRK, "aereo", "", False)
 
-    def test_non_login_redirect_succeeds_without_polling(self) -> None:
-        """A non-login 302 is authoritative — no POST-confirmation GET."""
+    def test_non_login_redirect_without_confirmation_fails(self) -> None:
         self._set_response()
-        create_alert(self.session, TRK, "aereo", "", False)
-        self.mock_al.assert_not_called()
+        self.mock_al.return_value = []
+        with self.assertRaisesRegex(OneWayError, "no confirmó"):
+            create_alert(self.session, TRK, "aereo", "", False)
+
+    def test_expiry_during_confirmation_is_not_retried_as_a_new_post(self) -> None:
+        self._set_response()
+        self.mock_al.side_effect = AuthenticationExpired("expired")
+        with self.assertRaises(OneWayError) as ctx:
+            create_alert(self.session, TRK, "aereo", "", False)
+        self.assertNotIsInstance(ctx.exception, AuthenticationExpired)
+        self.session.post.assert_called_once()
 
     def test_successful_creation(self) -> None:
         self._set_response()
@@ -85,6 +95,12 @@ class TestCreateAlertNetwork(unittest.TestCase):
         create_alert(self.session, TRK, "verification", "", True)
         data = self.session.post.call_args[1]["data"]
         self.assertEqual(data["consent_storage_fee"], "on")
+
+    def test_create_post_is_not_retried_on_network_error(self) -> None:
+        self.session.post.side_effect = RequestsError("timeout")
+        with self.assertRaises(RequestsError):
+            create_alert(self.session, TRK, "aereo", "", False)
+        self.session.post.assert_called_once()
 
 
 if __name__ == "__main__":

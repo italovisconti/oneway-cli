@@ -56,6 +56,25 @@ class TestParseTrackingPayload(unittest.TestCase):
         with self.assertRaises(OneWayError):
             parse_tracking_payload({"peso": "1 kg"}, TRK)
 
+    def test_null_values_use_placeholders(self) -> None:
+        result = parse_tracking_payload({
+            "uuid": "x",
+            "peso": None,
+            "dimensiones": None,
+            "fecha_llegada_usa": None,
+            "fecha_llegada_venezuela": "",
+            "warehouse_updates": [{"title": None, "description": "B", "date": None}],
+        }, TRK)
+        self.assertEqual(result.weight, "-")
+        self.assertEqual(result.dimensions, "-")
+        self.assertEqual(result.arrived_miami, "-")
+        self.assertEqual(result.arrived_venezuela, "-")
+        self.assertEqual(result.history[0], {"title": "", "description": "B", "date": ""})
+
+    def test_null_uuid_raises(self) -> None:
+        with self.assertRaises(OneWayError):
+            parse_tracking_payload({"uuid": None}, TRK)
+
     def test_history_robust(self) -> None:
         payload: dict = {
             "uuid": "x",

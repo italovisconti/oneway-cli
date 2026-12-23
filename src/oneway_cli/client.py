@@ -8,14 +8,17 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import keyring
 from bs4 import BeautifulSoup
 from curl_cffi import requests
+from curl_cffi.requests import RequestsError
 from keyring.errors import KeyringError, PasswordDeleteError
 from platformdirs import user_config_path
 
@@ -31,10 +34,15 @@ ORDERS_URL = f"{BASE_URL}/onewayidv2/orders"
 CONFIG_DIR = user_config_path("oneway-cli", ensure_exists=True)
 CONFIG_PATH = CONFIG_DIR / "config.json"
 SESSION_PATH = CONFIG_DIR / "session.json"
+TRACKING_SNAPSHOTS_PATH = CONFIG_DIR / "tracking_snapshots.json"
 LEGACY_CONFIG_PATH = Path.home() / ".config" / "oneway-alerts" / "config"
 LEGACY_SESSION_PATH = LEGACY_CONFIG_PATH.with_name("session.json")
 KEYRING_SERVICE = "oneway-cli"
 TRACKING_PATTERN = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$")
+ALERT_ID_PATTERN = re.compile(r"/onewayidv2/alert/([^/?#]+)")
+TRANSIENT_RETRY_ATTEMPTS = 2
+TRANSIENT_RETRY_DELAY_SECONDS = 0.5
+ALERT_PAGE_LIMIT = 100
 ALERT_TYPES = {
     "aereo": "Aérea",
     "maritimo": "Marítima",
@@ -69,6 +77,7 @@ class Alert:
     type: str
     tracking: str
     status: str
+    alert_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,6 +142,38 @@ class Order:
     order_uuid: str
     charges: list[OrderCharge]
     repacked_packages: list[RepackedPackage]
+
+
+@dataclass(frozen=True)
+class FieldChange:
+    field: str
+    previous: str
+    current: str
+
+
+@dataclass(frozen=True)
+class TrackingReport:
+    tracking: str
+    result: TrackingResult
+    first_check: bool
+    previous_checked_at: float | None
+    new_events: list[dict[str, str]]
+    changed_fields: list[FieldChange]
+
+
+@dataclass(frozen=True)
+class TrackingBrief:
+    tracking: str
+    latest_event: dict[str, str] | None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class Summary:
+    orders: list[Order]
+    total: str
+    trackings: list[TrackingBrief]
+    pending_alerts: list[Alert]
 
 
 def ensure_config_dir() -> None:
@@ -221,8 +262,28 @@ def login_page(response: requests.Response) -> bool:
     return response.url.rstrip("/") == LOGIN_URL.rstrip("/") or 'id="login_form"' in response.text
 
 
+def _request_with_retry(operation: Callable[[], requests.Response]) -> requests.Response:
+    """Retry a read-only request once after a transient network or 5xx failure."""
+    for attempt in range(TRANSIENT_RETRY_ATTEMPTS):
+        try:
+            response = operation()
+        except RequestsError:
+            if attempt + 1 >= TRANSIENT_RETRY_ATTEMPTS:
+                raise
+        else:
+            status = getattr(response, "status_code", None)
+            if (
+                not isinstance(status, int)
+                or status < 500
+                or attempt + 1 >= TRANSIENT_RETRY_ATTEMPTS
+            ):
+                return response
+        time.sleep(TRANSIENT_RETRY_DELAY_SECONDS)
+    raise AssertionError("unreachable")
+
+
 def protected_get(session: requests.Session, url: str, **kwargs: Any) -> requests.Response:
-    response = session.get(url, timeout=30, **kwargs)
+    response = _request_with_retry(lambda: session.get(url, timeout=30, **kwargs))
     response.raise_for_status()
     if login_page(response):
         raise AuthenticationExpired("La sesión expiró.")
@@ -341,7 +402,7 @@ def credentials(interactive: bool) -> tuple[str, str, bool]:
 
 
 def perform_login(session: requests.Session, email: str, password: str) -> None:
-    response = session.get(LOGIN_URL, timeout=30)
+    response = _request_with_retry(lambda: session.get(LOGIN_URL, timeout=30))
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
     login_form = soup.select_one("#login_form")
@@ -566,30 +627,50 @@ def orders(session: requests.Session) -> OrdersResult:
     return result
 
 
-def parse_alert_details_html(html: str, tracking: str) -> list[AlertDetail]:
-    """Parse alerts table HTML, including edit links when available.
+def normalize_search_text(value: str) -> str:
+    return unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode().lower()
 
-    Pure function — no session, no network.
+
+def parse_alert_details_html(
+    html: str, tracking: str | None = None
+) -> list[AlertDetail]:
+    """Parse alerts table HTML, including IDs and edit links when available.
+
+    With no tracking, all rows are returned. Pure function — no session, no network.
     """
     soup = BeautifulSoup(html, "html.parser")
     alerts: list[AlertDetail] = []
     for row in soup.select("table tbody tr"):
         cells = row.find_all("td")
-        if len(cells) < 4 or text(cells[2]).upper() != tracking:
+        if len(cells) < 4:
+            continue
+        row_tracking = text(cells[2]).upper()
+        if tracking is not None and row_tracking != tracking:
             continue
         edit_link = row.select_one('a[href*="/onewayidv2/alert/"][href$="/edit"]')
-        edit_url = str(edit_link["href"]) if edit_link else None
+        alert_link = row.select_one('a[href*="/onewayidv2/alert/"]') or edit_link
+        alert_id = ""
+        if alert_link is not None:
+            match = ALERT_ID_PATTERN.search(str(alert_link.get("href") or ""))
+            if match:
+                alert_id = match.group(1)
         alerts.append(
             AlertDetail(
-                Alert(text(cells[0]), text(cells[1]), text(cells[2]).upper(), text(cells[3])),
-                edit_url,
+                Alert(
+                    text(cells[0]),
+                    text(cells[1]),
+                    row_tracking,
+                    text(cells[3]),
+                    alert_id,
+                ),
+                str(edit_link["href"]) if edit_link else None,
             )
         )
     return alerts
 
 
-def parse_alerts_html(html: str, tracking: str) -> list[Alert]:
-    """Parse alerts table HTML into Alert objects, filtering by tracking number."""
+def parse_alerts_html(html: str, tracking: str | None = None) -> list[Alert]:
+    """Parse alerts table HTML into Alert objects, optionally filtering by tracking."""
     return [detail.alert for detail in parse_alert_details_html(html, tracking)]
 
 
@@ -600,6 +681,67 @@ def alert_details_for_tracking(session: requests.Session, tracking: str) -> list
     return alerts
 
 
+def next_alerts_page_url(html: str, current_url: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    link = soup.select_one('a[rel="next"]')
+    if link is None:
+        link = next(
+            (
+                candidate
+                for candidate in soup.select("a[href]")
+                if text(candidate).casefold() == "siguiente"
+            ),
+            None,
+        )
+    if link is None:
+        return None
+    href = str(link.get("href") or "").strip()
+    if not href:
+        return None
+    next_url = urljoin(current_url, href)
+    base = urlsplit(BASE_URL)
+    parsed = urlsplit(next_url)
+    if parsed.scheme not in {"http", "https"} or parsed.netloc != base.netloc:
+        return None
+    return None if next_url == current_url else next_url
+
+
+def _all_alert_details(session: requests.Session) -> list[AlertDetail]:
+    details: list[AlertDetail] = []
+    seen_urls: set[str] = set()
+    seen_ids: set[str] = set()
+    url = ALERTS_URL
+    for _ in range(ALERT_PAGE_LIMIT):
+        if url in seen_urls:
+            break
+        seen_urls.add(url)
+        response = protected_get(session, url)
+        for detail in parse_alert_details_html(response.text, None):
+            key = detail.alert.alert_id or "\0".join(
+                (detail.alert.date, detail.alert.type, detail.alert.tracking, detail.alert.status)
+            )
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            details.append(detail)
+        current_url = str(getattr(response, "url", None) or url)
+        next_url = next_alerts_page_url(response.text, current_url)
+        if not next_url:
+            break
+        url = next_url
+    save_session(session)
+    return details
+
+
+def alert_details(
+    session: requests.Session, tracking: str | None = None
+) -> list[AlertDetail]:
+    """Return alerts for one tracking, or all alerts across pages when tracking is None."""
+    if tracking is not None:
+        return alert_details_for_tracking(session, tracking)
+    return _all_alert_details(session)
+
+
 def alerts_for_tracking(session: requests.Session, tracking: str) -> list[Alert]:
     return [detail.alert for detail in alert_details_for_tracking(session, tracking)]
 
@@ -607,7 +749,7 @@ def alerts_for_tracking(session: requests.Session, tracking: str) -> list[Alert]
 def alert_type_exists(alerts: list[Alert], alert_type: str) -> bool:
     labels = ALERT_TYPE_LABELS[alert_type]
     return any(
-        any(label in unicodedata.normalize("NFKD", alert.type).encode("ascii", "ignore").decode().lower() for label in labels)
+        any(label in normalize_search_text(alert.type) for label in labels)
         for alert in alerts
     )
 
@@ -635,23 +777,75 @@ def create_alert(
     location = urljoin(ALERT_URL, response.headers.get("location", ""))
     if location.rstrip("/") == LOGIN_URL.rstrip("/"):
         raise AuthenticationExpired("La sesión expiró durante la creación de la alerta.")
-
-
-def delete_alert(session: requests.Session, tracking: str, alert_type: str) -> None:
-    if alert_type in UNSUPPORTED_ALERT_TYPES or alert_type not in ALERT_TYPES:
-        raise OneWayError(f"Tipo de alerta no soportado: {alert_type}.")
-    matching = [
-        detail
-        for detail in alert_details_for_tracking(session, tracking)
-        if alert_type_exists([detail.alert], alert_type)
-    ]
-    if not matching:
-        raise OneWayError(f"No existe una alerta {ALERT_TYPES[alert_type].lower()} para {tracking}.")
-    if len(matching) > 1:
+    try:
+        confirmed = alert_type_exists(alerts_for_tracking(session, tracking), alert_type)
+    except AuthenticationExpired as error:
         raise OneWayError(
-            f"Hay varias alertas {ALERT_TYPES[alert_type].lower()} para {tracking}; elimínalas desde el sitio."
-        )
-    edit_url = matching[0].edit_url
+            "No se pudo confirmar la creación de la alerta porque la sesión expiró. "
+            "Consulta las alertas antes de volver a intentarlo."
+        ) from error
+    if not confirmed:
+        raise OneWayError("El sitio no confirmó la creación de la alerta.")
+
+
+def select_alert(
+    session: requests.Session,
+    tracking: str | None = None,
+    alert_type: str | None = None,
+    alert_id: str | None = None,
+) -> AlertDetail:
+    """Resolve one editable alert by ID (full or unique prefix) or tracking + type."""
+    if alert_id is not None:
+        if tracking is not None or alert_type is not None:
+            raise OneWayError("Usa --id solo, o indica el tracking y --type.")
+        needle = alert_id.strip().lower()
+        if not needle:
+            raise OneWayError("Indica un ID de alerta válido.")
+        candidates = [
+            detail
+            for detail in alert_details(session)
+            if detail.alert.alert_id and detail.alert.alert_id.lower().startswith(needle)
+        ]
+        exact = [detail for detail in candidates if detail.alert.alert_id.lower() == needle]
+        matching = exact or candidates
+        if not matching:
+            raise OneWayError(f"No existe una alerta con ID {alert_id}.")
+        if len(matching) > 1:
+            ids = ", ".join(sorted({detail.alert.alert_id for detail in matching}))
+            raise OneWayError(f"El ID {alert_id} es ambiguo; coincide con: {ids}.")
+        detail = matching[0]
+    else:
+        if tracking is None or alert_type is None:
+            raise OneWayError("Indica el tracking y --type, o usa --id.")
+        if alert_type in UNSUPPORTED_ALERT_TYPES or alert_type not in ALERT_TYPES:
+            raise OneWayError(f"Tipo de alerta no soportado: {alert_type}.")
+        matching = [
+            detail
+            for detail in alert_details_for_tracking(session, tracking)
+            if alert_type_exists([detail.alert], alert_type)
+        ]
+        if not matching:
+            raise OneWayError(
+                f"No existe una alerta {ALERT_TYPES[alert_type].lower()} para {tracking}."
+            )
+        if len(matching) > 1:
+            ids = ", ".join(
+                detail.alert.alert_id[:8] if detail.alert.alert_id else "?"
+                for detail in matching
+            )
+            raise OneWayError(
+                f"Hay varias alertas {ALERT_TYPES[alert_type].lower()} para {tracking}; "
+                f"usa --id con uno de estos IDs: {ids}."
+            )
+        detail = matching[0]
+    if not detail.edit_url:
+        raise OneWayError("Esta alerta no se puede eliminar desde el sitio.")
+    return detail
+
+
+def delete_alert_detail(session: requests.Session, detail: AlertDetail) -> None:
+    alert = detail.alert
+    edit_url = detail.edit_url
     if not edit_url:
         raise OneWayError("Esta alerta no se puede eliminar desde el sitio.")
 
@@ -678,11 +872,40 @@ def delete_alert(session: requests.Session, tracking: str, alert_type: str) -> N
     location = urljoin(delete_url, response.headers.get("location", ""))
     if location.rstrip("/") == LOGIN_URL.rstrip("/"):
         raise AuthenticationExpired("La sesión expiró durante la eliminación de la alerta.")
-    if any(
-        alert_type_exists([detail.alert], alert_type)
-        for detail in alert_details_for_tracking(session, tracking)
-    ):
+    remaining = alert_details_for_tracking(session, alert.tracking)
+    if alert.alert_id:
+        still_present = any(
+            other.alert.alert_id == alert.alert_id for other in remaining
+        )
+    else:
+        matching_type = next(
+            (key for key in ALERT_TYPES if alert_type_exists([alert], key)),
+            None,
+        )
+        still_present = (
+            any(alert_type_exists([other.alert], matching_type) for other in remaining)
+            if matching_type
+            else bool(remaining)
+        )
+    if still_present:
         raise OneWayError("El sitio no confirmó la eliminación de la alerta.")
+
+
+def delete_alert(
+    session: requests.Session,
+    tracking: str | None = None,
+    alert_type: str | None = None,
+    *,
+    alert_id: str | None = None,
+    dry_run: bool = False,
+) -> AlertDetail:
+    detail = select_alert(
+        session, tracking=tracking, alert_type=alert_type, alert_id=alert_id
+    )
+    if dry_run:
+        return detail
+    delete_alert_detail(session, detail)
+    return detail
 
 
 def lookup_tracking(session: requests.Session, tracking: str) -> TrackingResult:
@@ -690,12 +913,14 @@ def lookup_tracking(session: requests.Session, tracking: str) -> TrackingResult:
     csrf = csrf_token(response.text)
     if not csrf:
         raise OneWayError("La página de tracking no contiene un token CSRF.")
-    response = session.post(
-        TRACKING_LOOKUP_URL,
-        json={"tracking": tracking},
-        headers={"X-CSRF-TOKEN": csrf, "X-Requested-With": "XMLHttpRequest"},
-        timeout=30,
-        allow_redirects=False,
+    response = _request_with_retry(
+        lambda: session.post(
+            TRACKING_LOOKUP_URL,
+            json={"tracking": tracking},
+            headers={"X-CSRF-TOKEN": csrf, "X-Requested-With": "XMLHttpRequest"},
+            timeout=30,
+            allow_redirects=False,
+        )
     )
     if response.status_code in {301, 302, 303} or login_page(response):
         raise AuthenticationExpired("La sesión expiró al consultar el tracking.")
@@ -709,27 +934,209 @@ def lookup_tracking(session: requests.Session, tracking: str) -> TrackingResult:
     return result
 
 
+def _text_or_default(value: Any, default: str) -> str:
+    if value is None or value == "":
+        return default
+    return str(value)
+
+
 def parse_tracking_payload(payload: Any, tracking: str) -> TrackingResult:
     """Parse a tracking JSON dict into a TrackingResult.
 
     Pure function — no session, no network.
     Raises OneWayError when the payload is invalid.
     """
-    if not isinstance(payload, dict) or "uuid" not in payload:
+    if not isinstance(payload, dict) or not payload.get("uuid"):
         raise OneWayError(f"No se encontró información para {tracking}.")
     updates = payload.get("warehouse_updates")
     history = [
-        {key: str(update.get(key, "")) for key in ("title", "description", "date")}
+        {
+            key: _text_or_default(update.get(key), "")
+            for key in ("title", "description", "date")
+        }
         for update in updates
         if isinstance(update, dict)
     ] if isinstance(updates, list) else []
     return TrackingResult(
         tracking=tracking,
-        weight=str(payload.get("peso", "-")),
-        dimensions=str(payload.get("dimensiones", "-")),
-        arrived_miami=str(payload.get("fecha_llegada_usa", "-")),
-        arrived_venezuela=str(payload.get("fecha_llegada_venezuela", "-")),
+        weight=_text_or_default(payload.get("peso"), "-"),
+        dimensions=_text_or_default(payload.get("dimensiones"), "-"),
+        arrived_miami=_text_or_default(payload.get("fecha_llegada_usa"), "-"),
+        arrived_venezuela=_text_or_default(payload.get("fecha_llegada_venezuela"), "-"),
         history=history,
+    )
+
+
+TRACKING_CHANGE_FIELDS = (
+    "weight",
+    "dimensions",
+    "arrived_miami",
+    "arrived_venezuela",
+)
+
+
+def _event_signature(event: dict[str, str]) -> tuple[str, str, str]:
+    return (
+        event.get("date", ""),
+        event.get("title", ""),
+        event.get("description", ""),
+    )
+
+
+def compare_tracking(
+    previous: TrackingResult | None,
+    current: TrackingResult,
+    previous_checked_at: float | None = None,
+) -> TrackingReport:
+    """Compare a previous tracking snapshot with the current result (pure)."""
+    if previous is None:
+        return TrackingReport(
+            tracking=current.tracking,
+            result=current,
+            first_check=True,
+            previous_checked_at=None,
+            new_events=[],
+            changed_fields=[],
+        )
+    remaining = Counter(_event_signature(event) for event in previous.history)
+    new_events: list[dict[str, str]] = []
+    for event in current.history:
+        signature = _event_signature(event)
+        if remaining[signature] > 0:
+            remaining[signature] -= 1
+        else:
+            new_events.append(event)
+    changed_fields = [
+        FieldChange(
+            field=field,
+            previous=getattr(previous, field),
+            current=getattr(current, field),
+        )
+        for field in TRACKING_CHANGE_FIELDS
+        if getattr(previous, field) != getattr(current, field)
+    ]
+    return TrackingReport(
+        tracking=current.tracking,
+        result=current,
+        first_check=False,
+        previous_checked_at=previous_checked_at,
+        new_events=new_events,
+        changed_fields=changed_fields,
+    )
+
+
+def _tracking_to_dict(result: TrackingResult) -> dict[str, Any]:
+    return {
+        "tracking": result.tracking,
+        "weight": result.weight,
+        "dimensions": result.dimensions,
+        "arrived_miami": result.arrived_miami,
+        "arrived_venezuela": result.arrived_venezuela,
+        "history": [dict(event) for event in result.history],
+    }
+
+
+def _stored_tracking_result(data: Any, tracking: str) -> TrackingResult | None:
+    if not isinstance(data, dict):
+        return None
+    history = data.get("history")
+    if not isinstance(history, list):
+        return None
+    events: list[dict[str, str]] = []
+    for event in history:
+        if not isinstance(event, dict):
+            continue
+        events.append(
+            {
+                key: _text_or_default(event.get(key), "")
+                for key in ("title", "description", "date")
+            }
+        )
+    return TrackingResult(
+        tracking=_text_or_default(data.get("tracking"), tracking),
+        weight=_text_or_default(data.get("weight"), "-"),
+        dimensions=_text_or_default(data.get("dimensions"), "-"),
+        arrived_miami=_text_or_default(data.get("arrived_miami"), "-"),
+        arrived_venezuela=_text_or_default(data.get("arrived_venezuela"), "-"),
+        history=events,
+    )
+
+
+def tracking_changes(session: requests.Session, tracking: str) -> TrackingReport:
+    """Look up a tracking, compare with the saved snapshot and update the snapshot."""
+    current = lookup_tracking(session, tracking)
+    raw_snapshots = read_json(TRACKING_SNAPSHOTS_PATH)
+    snapshots = raw_snapshots if isinstance(raw_snapshots, dict) else {}
+    entry = snapshots.get(tracking)
+    previous: TrackingResult | None = None
+    previous_checked_at: float | None = None
+    if isinstance(entry, dict):
+        previous = _stored_tracking_result(entry.get("result"), tracking)
+        checked_at = entry.get("checked_at")
+        if isinstance(checked_at, int | float):
+            previous_checked_at = float(checked_at)
+    report = compare_tracking(previous, current)
+    if previous_checked_at is not None:
+        report = TrackingReport(
+            tracking=report.tracking,
+            result=report.result,
+            first_check=report.first_check,
+            previous_checked_at=previous_checked_at,
+            new_events=report.new_events,
+            changed_fields=report.changed_fields,
+        )
+    updated = dict(snapshots)
+    updated[tracking] = {
+        "checked_at": time.time(),
+        "result": _tracking_to_dict(current),
+    }
+    try:
+        atomic_write(
+            TRACKING_SNAPSHOTS_PATH,
+            json.dumps(updated, ensure_ascii=False),
+            0o600,
+        )
+    except OSError as error:
+        raise OneWayError(f"No se pudo guardar el estado del tracking: {error}") from error
+    return report
+
+
+def summary(session: requests.Session) -> Summary:
+    """Build a quick account summary from orders, tracking lookups and pending alerts."""
+    result = orders(session)
+    active_orders = [
+        order
+        for order in result.orders
+        if not order.is_detail and order.status.strip().lower() != "pagado"
+    ]
+    trackings: list[TrackingBrief] = []
+    seen: set[str] = set()
+    for order in active_orders:
+        if order.is_detail or not order.tracking:
+            continue
+        try:
+            tracking = validate_tracking(order.tracking)
+        except OneWayError:
+            continue
+        if tracking in seen:
+            continue
+        seen.add(tracking)
+        try:
+            lookup = lookup_tracking(session, tracking)
+            latest_event = lookup.history[-1] if lookup.history else None
+            trackings.append(TrackingBrief(tracking, latest_event))
+        except (OneWayError, RequestsError) as error:
+            trackings.append(TrackingBrief(tracking, None, str(error)))
+    pending_alerts = [
+        detail.alert
+        for detail in alert_details(session)
+        if "pendiente" in normalize_search_text(detail.alert.status)
+    ]
+    return Summary(
+        orders=active_orders,
+        total=result.total,
+        trackings=trackings,
+        pending_alerts=pending_alerts,
     )
 
 
@@ -763,19 +1170,33 @@ def logout(forget_credentials: bool = False) -> None:
         session.close()
         clear_session()
     if forget_credentials:
-        email = configured_email()
-        if email:
-            try:
-                keyring.delete_password(KEYRING_SERVICE, email)
-            except PasswordDeleteError:
-                pass
-        CONFIG_PATH.unlink(missing_ok=True)
+        email = configured_email() or os.getenv("ONEWAY_EMAIL")
+        try:
+            if email:
+                try:
+                    keyring.delete_password(KEYRING_SERVICE, email)
+                except PasswordDeleteError:
+                    pass
+        except KeyringError as error:
+            raise OneWayError(f"No se pudo borrar la clave del llavero: {error}") from error
+        finally:
+            CONFIG_PATH.unlink(missing_ok=True)
 
 
 def session_status() -> tuple[bool, int | None]:
     payload = session_payload()
     cookies = payload.get("cookies") if payload else None
-    if not isinstance(cookies, list):
+    if not isinstance(cookies, list) or len(cookies) != 2:
+        return False, None
+    if {cookie.get("name") for cookie in cookies if isinstance(cookie, dict)} != {
+        "XSRF-TOKEN", "one_way_cargo_session"
+    }:
+        return False, None
+    if not all(
+        isinstance(cookie, dict)
+        and all(key in cookie for key in ("value", "domain", "path", "secure"))
+        for cookie in cookies
+    ):
         return False, None
     now = time.time()
     cookie_expirations = [
@@ -783,11 +1204,10 @@ def session_status() -> tuple[bool, int | None]:
         for cookie in cookies
         if isinstance(cookie, dict) and isinstance(cookie.get("expires"), int | float)
     ]
-    if cookie_expirations:
-        expires = min(cookie_expirations)
-    else:
-        saved_at = payload.get("saved_at") if isinstance(payload, dict) else None
-        if not isinstance(saved_at, int | float):
-            return False, None
-        expires = int(saved_at + SESSION_MAX_AGE_SECONDS)
+    saved_at = payload.get("saved_at") if isinstance(payload, dict) else None
+    if isinstance(saved_at, int | float):
+        cookie_expirations.append(int(saved_at + SESSION_MAX_AGE_SECONDS))
+    if not cookie_expirations:
+        return False, None
+    expires = min(cookie_expirations)
     return expires > now, expires
