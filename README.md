@@ -229,7 +229,8 @@ Las solicitudes de lectura (incluido el POST de consulta de tracking) reintentan
 ## Uso por agentes
 
 - [`AGENTS.md`](AGENTS.md) contiene las reglas operativas y de seguridad para agentes.
-- [`.opencode/skills/oneway-cli/SKILL.md`](.opencode/skills/oneway-cli/SKILL.md) es una skill de proyecto con comandos, ejemplos y criterios de confirmación para que un agente sepa cuándo usar el CLI sin improvisar.
+- [`.agents/skills/oneway-cli/SKILL.md`](.agents/skills/oneway-cli/SKILL.md) es una skill portable con el formato abierto [Agent Skills](https://agentskills.io/specification) (`name`, `description` y `SKILL.md`), con comandos, ejemplos y criterios de confirmación para que un agente sepa cuándo usar el CLI sin improvisar.
+- La ruta `.agents/skills/` la detectan herramientas compatibles como VS Code/Copilot, OpenCode y Codex. Para Claude Code, que busca en `.claude/skills/`, se incluye un enlace simbólico `.claude/skills/oneway-cli` que apunta a la misma skill, sin duplicar el contenido.
 
 ## Estado
 

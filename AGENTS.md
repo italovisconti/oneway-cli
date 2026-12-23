@@ -1,6 +1,6 @@
 # Instrucciones para agentes
 
-- Lee `.opencode/skills/oneway-cli/SKILL.md` antes de usar el CLI; contiene
+- Lee `.agents/skills/oneway-cli/SKILL.md` antes de usar el CLI; contiene
   comandos, flags, formatos JSON y reglas de confirmación.
 - Las credenciales se proporcionan mediante `ONEWAY_EMAIL` y `ONEWAY_PASSWORD`.
   Nunca escribas sus valores en archivos versionados, mensajes o registros.

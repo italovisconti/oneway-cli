@@ -1,6 +1,8 @@
 ---
-name: OneWay CLI
-description: Usar oneway-cli para consultar órdenes, resumen de cuenta, trackings, alertas y cambios de estado de One Way Cargo desde la terminal.
+name: oneway-cli
+description: Usar oneway-cli para consultar órdenes, resumen de cuenta, trackings, alertas y cambios de estado de One Way Cargo desde la terminal. Úsala cuando el usuario pregunte por sus pedidos, trackings, alertas o quiera crearlas o eliminarlas.
+license: MIT
+compatibility: Requiere Python 3.11+ y acceso a https://onewaycargo.net
 ---
 
 # OneWay CLI
